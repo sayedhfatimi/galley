@@ -12,6 +12,9 @@ dist
 dist-ssr
 *.local
 
+# Wrangler's local state (wrangler.jsonc)
+.wrangler/
+
 # Scratch directory for the maintainer-only TeX Live bundle builder. Its .fls
 # files record absolute paths from the machine that ran it.
 .texlive-build
