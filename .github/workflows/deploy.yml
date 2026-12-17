@@ -1,0 +1,140 @@
+# Builds galley at a v* tag and deploys dist/ to the Worker "galley" (wrangler.jsonc), served
+# at galley.valeon.blog. Production deploys only from a v* tag, never from a branch.
+# Started by:
+#   - a push of a v* tag: deploys only when the repository variable AUTO_DEPLOY is 'true'.
+#     Otherwise the run deploys nothing and says so in a warning and the job summary;
+#   - workflow_dispatch: always deploys, but only when started at a v* tag ("Use workflow
+#     from" → the tag). Started from a branch, the deploy job fails before building.
+# The deploy job checks that package.json's version is the tag's (v2.3.0 → 2.3.0): a release
+# whose bump was missed fails before anything is deployed.
+# Secret: CLOUDFLARE_API_TOKEN, only in the `cloudflare-production` environment (deployment
+# rule: branch main, for preview.yml, and tags v*), which the deploy job runs in. Variables:
+# CLOUDFLARE_ACCOUNT_ID, AUTO_DEPLOY. The first deploy creates the Worker; create the
+# environment with its secret, and set CLOUDFLARE_ACCOUNT_ID, before it runs (GitHub would
+# create a missing environment on first use, unprotected and empty).
+name: deploy
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Decides whether to deploy. It has no environment, so a gated tag push never enters
+  # cloudflare-production.
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      deploy: ${{ steps.switch.outputs.deploy }}
+    steps:
+      - name: Deploy switch (tag pushes need AUTO_DEPLOY)
+        id: switch
+        env:
+          EVENT: ${{ github.event_name }}
+          AUTO_DEPLOY: ${{ vars.AUTO_DEPLOY }}
+        run: |
+          if [ "$EVENT" = push ] && [ "$AUTO_DEPLOY" != true ]; then
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Skipped: auto-deploy is off"
+              echo "The repository variable \`AUTO_DEPLOY\` is not \`true\`, so this tag push deployed nothing."
+              echo "Run this workflow by hand at the tag to deploy it."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::AUTO_DEPLOY is not 'true': this tag push deployed nothing"
+          else
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  deploy:
+    needs: check
+    if: needs.check.outputs.deploy == 'true'
+    # CLOUDFLARE_API_TOKEN lives only here; the environment admits main and v* tags
+    environment: cloudflare-production
+    # One deploy at a time; a running or queued deploy is never cancelled. preview.yml has its
+    # own group, so a preview never replaces a pending deploy.
+    concurrency:
+      group: galley-deploy
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      # The environment also admits main (for preview.yml), so a dispatch from main would get
+      # this far: production is built from tags only.
+      - name: Production deploys only from a v* tag
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          case "$REF" in
+            refs/tags/v*) echo "deploying $REF" ;;
+            *)
+              echo "::error::production deploys only from a v* tag; this run is on $REF. Dispatch it with \"Use workflow from\" set to the tag."
+              exit 1
+              ;;
+          esac
+
+      - name: Check out the tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check package.json's version is the tag's
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(jq -r .version package.json)
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::package.json at $TAG says '$version', the tag says '${TAG#v}'"
+            exit 1
+          fi
+          echo "package.json: $version"
+
+      - name: Set up bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+
+      - name: Cache bun installs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+
+      - name: Install
+        run: bun install --frozen-lockfile
+
+      - name: Build
+        run: bun run build
+
+      # as ci.yml: Workers serves no asset of 25 MiB or more
+      - name: Check asset sizes (under 25 MiB each)
+        run: |
+          too_big=$(find dist -type f -size +26214399c -printf '%s bytes  %p\n')
+          if [ -n "$too_big" ]; then
+            echo "::error::a file reaches Workers' 25 MiB per-asset limit"
+            echo "$too_big"
+            exit 1
+          fi
+
+      - name: Deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: bunx wrangler deploy --message "galley $TAG · ${SHA:0:7}" --tag "$TAG"
+
+      - name: Summary
+        env:
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          {
+            echo "### Deployed galley $TAG"
+            echo "Commit \`${SHA:0:7}\`, $(find dist -type f | wc -l) files, to https://galley.valeon.blog/."
+          } >> "$GITHUB_STEP_SUMMARY"
