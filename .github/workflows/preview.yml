@@ -1,0 +1,99 @@
+# Builds main and uploads it as a Worker version with the preview alias "preview", served at
+# PREVIEW_URL (a workers.dev Version URL). It never runs `wrangler deploy`, so the live site is
+# untouched. `versions upload` needs the Worker to exist first: the first deploy.yml run that
+# deploys creates it. A preview is not private: anyone with PREVIEW_URL can open it (noindex
+# keeps it out of search), so it shows unreleased work on main to whoever has the address.
+# Runs in the `cloudflare-production` environment, the only home of CLOUDFLARE_API_TOKEN, which
+# admits main and v* tags: dispatch it from main (a v* tag also works).
+# Every file it serves carries `X-Robots-Tag: noindex`.
+name: preview
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: galley-preview
+  cancel-in-progress: false
+
+jobs:
+  preview:
+    environment: cloudflare-production
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      WRANGLER_SEND_METRICS: "false"
+      # preview-<worker name>.<account workers.dev subdomain>.workers.dev; checked against
+      # wrangler's answer after the upload
+      PREVIEW_URL: https://preview-galley.sayedhfatimi.workers.dev/
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+
+      - name: Cache bun installs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+
+      - name: Install
+        run: bun install --frozen-lockfile
+
+      - name: Build
+        run: bun run build
+
+      # as ci.yml: Workers serves no asset of 25 MiB or more
+      - name: Check asset sizes (under 25 MiB each)
+        run: |
+          too_big=$(find dist -type f -size +26214399c -printf '%s bytes  %p\n')
+          if [ -n "$too_big" ]; then
+            echo "::error::a file reaches Workers' 25 MiB per-asset limit"
+            echo "$too_big"
+            exit 1
+          fi
+
+      # a preview must never be indexed; the header covers every file type, unlike a <meta> tag
+      - name: Mark every response noindex
+        run: |
+          printf '\n# preview build: never indexed\n/*\n  X-Robots-Tag: noindex\n' >> dist/_headers
+          cat dist/_headers
+
+      - name: Upload the preview version
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_OUTPUT_FILE_PATH: ${{ runner.temp }}/wrangler-output.ndjson
+          REF: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          bunx wrangler versions upload --preview-alias preview \
+            --message "preview: galley ${REF:0:60} · ${SHA:0:7}"
+          # the URLs come from wrangler's machine-readable record, never from its terminal text
+          record=$(jq -c 'select(.type == "version-upload")' "$WRANGLER_OUTPUT_FILE_PATH" | tail -n 1)
+          alias_url=$(jq -r '.preview_alias_url // empty' <<<"$record")
+          version_url=$(jq -r '.preview_url // empty' <<<"$record")
+          version_id=$(jq -r '.version_id // empty' <<<"$record")
+          {
+            echo "### Preview of galley \`$REF\`"
+            echo "- Alias: ${alias_url:-none reported}"
+            echo "- This version: ${version_url:-none reported} (\`$version_id\`)"
+            echo "- Commit \`${SHA:0:7}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -z "$alias_url" ]; then
+            echo "::error::wrangler reported no preview alias URL (are preview_urls on, and does the Worker exist?)"
+            exit 1
+          fi
+          if [ "${alias_url%/}/" != "$PREVIEW_URL" ]; then
+            echo "::error::the alias is served at $alias_url, not $PREVIEW_URL; update PREVIEW_URL in preview.yml"
+            exit 1
+          fi
+          echo "preview: $alias_url"

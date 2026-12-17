@@ -1,3 +1,6 @@
+# Checks every push to main and every pull request into it: Biome, the types, the tests and a
+# production build, then that no built file reaches Workers' 25 MiB per-asset limit and that
+# the Worker config is valid (a wrangler dry run, no credentials). Deploying is deploy.yml's.
 name: CI
 
 on:
@@ -6,17 +9,51 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   quality:
     name: Lint, typecheck, test, build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      WRANGLER_SEND_METRICS: "false"
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          bun-version: latest
+          persist-credentials: false
+
+      - name: Set up bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+
+      - name: Cache bun installs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+
       - run: bun install --frozen-lockfile
       - run: bun run check
       - run: bun run typecheck
       - run: bun run test
       - run: bun run build
+
+      # Workers serves no asset of 25 MiB or more. The largest today is
+      # texlive/swiftlatexxetex.fmt at 22.1 MiB; a TeX Live rebuild that grows past the limit
+      # fails here rather than at deploy. 26214399 bytes is 25 MiB less one.
+      - name: Check asset sizes (under 25 MiB each)
+        run: |
+          too_big=$(find dist -type f -size +26214399c -printf '%s bytes  %p\n')
+          if [ -n "$too_big" ]; then
+            echo "::error::a file reaches Workers' 25 MiB per-asset limit"
+            echo "$too_big"
+            exit 1
+          fi
+          echo "largest asset: $(find dist -type f -printf '%s %p\n' | sort -n | tail -n 1)"
+
+      - name: Check the Worker config (dry run)
+        run: bunx wrangler deploy --dry-run
