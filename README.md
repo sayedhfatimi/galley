@@ -617,6 +617,19 @@ output.
 **Stack:** Vite, React, TypeScript, Tailwind, shadcn/ui, TipTap, Zustand, MathJax, Vitest,
 Biome, and SwiftLaTeX's XeTeX + dvipdfmx compiled to WebAssembly.
 
+### Deploying
+
+galley is served from a static-assets Cloudflare Worker (`wrangler.jsonc`) at
+[galley.valeon.blog](https://galley.valeon.blog). A release deploys from its `v*` tag:
+pushing the tag runs `.github/workflows/deploy.yml`, which deploys only while the
+repository variable `AUTO_DEPLOY` is `true`; otherwise it deploys nothing and says so.
+Running that workflow by hand at a tag always deploys it. Either way, the deploy fails if
+`package.json`'s version isn't the tag's. A push to `main` deploys nothing. The deploy
+token is the `CLOUDFLARE_API_TOKEN` secret of the `cloudflare-production` environment. The
+site loads no analytics: as [Nothing leaves your device](#nothing-leaves-your-device) says,
+galley's only network requests are for its own static files. `preview.yml`, run by hand
+from `main`, uploads `main` to a `noindex` preview URL without touching the live site.
+
 ## Licence
 
 **AGPL-3.0-or-later**, because the WebAssembly TeX engines are. The vendored engine glue in
