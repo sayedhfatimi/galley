@@ -54,8 +54,10 @@ jobs:
     if: needs.check.outputs.deploy == 'true'
     # CLOUDFLARE_API_TOKEN lives only here; the environment admits main and v* tags
     environment: cloudflare-production
-    # One deploy at a time; a running or queued deploy is never cancelled. preview.yml has its
-    # own group, so a preview never replaces a pending deploy.
+    # One deploy at a time. cancel-in-progress false: a running deploy is never cancelled. GitHub
+    # keeps one pending run per group, so a newer queued deploy replaces an older queued one. The
+    # group lives on this job, not the workflow, so a gated tag push (this job skipped) never
+    # takes the slot. preview.yml has its own group, so a preview never replaces a pending deploy.
     concurrency:
       group: galley-deploy
       cancel-in-progress: false
